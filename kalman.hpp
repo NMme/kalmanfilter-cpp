@@ -52,7 +52,7 @@ class KalmanFilter {
         void filter_step(const Eigen::VectorXd& y); // combine prediction + update
         void filter_step(const Eigen::VectorXd& y, const Eigen::VectorXd& u);
 
-        // Some getter functions
+        // Some getter functions with inline definition
         Eigen::VectorXd get_state() { return x_hat; };
         double get_time() { return t; };
 
