@@ -1,10 +1,11 @@
+#pragma once
 #include <eigen3/Eigen/Dense>
 
 class KalmanFilter {
 
     // Declare all relevant matrices
     Eigen::MatrixXd F;  // State propagation matrix
-    Eigen::MatrixXd B;  // System noise dynamic
+    Eigen::MatrixXd B;  // Control input matrix
     Eigen::MatrixXd Q;  // System/Process noise covariance matrix
     Eigen::MatrixXd H;  // Observation matrix
     Eigen::MatrixXd R;  // Measurement noise covariance matrix
@@ -33,8 +34,7 @@ class KalmanFilter {
 
 
     public:
-        KalmanFilter();                 // empty constructor
-        KalmanFilter(                   // full constructor
+        KalmanFilter(
             double dt, 
             const Eigen::MatrixXd& F,
             const Eigen::MatrixXd& B,
@@ -48,13 +48,14 @@ class KalmanFilter {
 
         void predict();                             // prediction step: soley based on system dynamic
         void predict(const Eigen::VectorXd& u);      // prediction step: with control input
-        void update(const Eigen::VectorXd& y);      // update step: correct prediction based on measurements
-        void filter_step(const Eigen::VectorXd& y); // combine prediction + update
-        void filter_step(const Eigen::VectorXd& y, const Eigen::VectorXd& u);
+        void update(const Eigen::VectorXd& z);      // update step: correct prediction with measurement z
+        void filter_step(const Eigen::VectorXd& z); // combine prediction + update
+        void filter_step(const Eigen::VectorXd& z, const Eigen::VectorXd& u);
 
         // Some getter functions with inline definition
         Eigen::VectorXd get_state() { return x_hat; };
         double get_time() { return t; };
+        Eigen::MatrixXd get_gain() { return K; };
 
 
 };

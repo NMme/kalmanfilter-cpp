@@ -1,0 +1,190 @@
+<meta charset="utf-8">
+<title>Q Wave</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  /* Layout: full-bleed field of 1D filters, Q rising left to right; error curve in a band along the bottom. Single dark look by choice. */
+  :root {
+    --ink: #0b0d14;
+    --chalk: #e9e4da;
+    --dim: #8a8fa3;
+    --teal: #2fb3a6;
+    --ember: #ff7a45;
+    --line: rgba(233, 228, 218, 0.18);
+    --display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+    --sab: env(safe-area-inset-bottom, 0px);
+    color-scheme: dark;
+  }
+  html, body { height: 100%; }
+  body { background: var(--ink); color: var(--chalk); overflow: hidden; font-family: var(--mono); }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .hud {
+    position: fixed; z-index: 1; top: 0; left: 0;
+    padding-block: calc(env(safe-area-inset-top, 0px) + 16px) 16px;
+    background: rgba(11, 13, 20, .78); backdrop-filter: blur(8px); border-bottom-right-radius: 12px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    display: grid; gap: 10px; max-width: 36rem;
+  }
+  h1 { margin: 0; font-family: var(--display); font-weight: 400; font-size: clamp(1.7rem, 4vw, 2.4rem); line-height: 1; }
+  h1 em { color: var(--teal); }
+  p { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--dim); }
+  p b { color: var(--chalk); font-weight: 500; }
+  .modes { display: flex; flex-wrap: wrap; gap: 0; border: 1px solid var(--line); border-radius: 6px; width: fit-content; overflow: hidden; backdrop-filter: blur(6px); }
+  .modes button {
+    font: inherit; font-size: 12px; color: var(--dim); background: rgba(11, 13, 20, .6);
+    border: 0; border-right: 1px solid var(--line); padding: 7px 12px; cursor: pointer;
+  }
+  .modes button:last-child { border-right: 0; }
+  .modes button:hover { color: var(--chalk); }
+  .modes button[aria-pressed="true"] { color: var(--ink); background: var(--chalk); }
+  .modes button:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
+</style>
+
+<canvas id="c"></canvas>
+<div class="hud">
+  <h1>Q <em>Wave</em></h1>
+  <p>Every pixel is its own 1D Kalman filter watching a noisy, drifting wave. All of them get the same kind of data. Only their process noise <b>Q</b> differs, rising from left to right: <b>smooth but late</b> on the left, <b>fast but noisy</b> on the right.</p>
+  <div class="modes" role="group" aria-label="What to show">
+    <button id="m-est" type="button" aria-pressed="true">Estimate</button>
+    <button id="m-meas" type="button" aria-pressed="false">Measurements</button>
+    <button id="m-true" type="button" aria-pressed="false">Hidden wave</button>
+    <button id="m-err" type="button" aria-pressed="false">Error</button>
+  </div>
+</div>
+
+<script>
+// ---------- model ----------
+// Hidden field: sum of three travelling plane waves. Each cell measures it with noise σ and runs
+// a scalar random-walk Kalman filter: P += Q; K = P/(P+R); x += K(z - x); P *= 1-K.
+const COLS = 160;
+const LOG_Q_MIN = -5, LOG_Q_MAX = 0;
+const SIGMA = 0.6, R = SIGMA * SIGMA;
+const SPEED = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0.4 : 1;
+
+const Q = Float64Array.from({ length: COLS }, (_, c) => 10 ** (LOG_Q_MIN + (LOG_Q_MAX - LOG_Q_MIN) * c / (COLS - 1)));
+const waves = Array.from({ length: 3 }, () => {
+  const th = Math.random() * 2 * Math.PI, k = 0.05 + Math.random() * 0.08;
+  return { kx: k * Math.cos(th), ky: k * Math.sin(th), w: (0.025 + Math.random() * 0.04) * SPEED, ph: Math.random() * 6.3 };
+});
+const field = (x, y, t) => waves.reduce((s, v) => s + Math.sin(v.kx * x + v.ky * y - v.w * t + v.ph), 0) / 1.6;
+
+let rows, xh, P, err2, img, off, octx, t = 0, mode = "est";
+const randn = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+
+// ---------- colour ----------
+function lut(stops) {
+  const out = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const u = i / 255 * (stops.length - 1), j = Math.min(Math.floor(u), stops.length - 2), f = u - j;
+    for (let ch = 0; ch < 3; ch++) out[i * 3 + ch] = stops[j][ch] + (stops[j + 1][ch] - stops[j][ch]) * f;
+  }
+  return out;
+}
+const VAL = lut([[11, 13, 20], [43, 47, 107], [47, 179, 166], [242, 214, 162]]);
+const ERR = lut([[11, 13, 20], [90, 30, 40], [255, 122, 69], [255, 231, 194]]);
+
+// ---------- canvas ----------
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let W, H, dpr;
+function resize() {
+  dpr = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  rows = Math.max(20, Math.round(COLS * H / W));
+  xh = new Float32Array(COLS * rows);
+  P = new Float64Array(COLS).fill(1);
+  err2 = new Float64Array(COLS).fill(0.5);
+  off = document.createElement("canvas"); off.width = COLS; off.height = rows;
+  octx = off.getContext("2d"); img = octx.createImageData(COLS, rows);
+}
+addEventListener("resize", resize);
+resize();
+
+function frame() {
+  t += 1;
+  const d = img.data;
+  const rowErr = new Float64Array(COLS);
+  for (let c = 0; c < COLS; c++) {
+    P[c] += Q[c];
+    const K = P[c] / (P[c] + R);
+    P[c] *= 1 - K;
+    for (let r = 0; r < rows; r++) {
+      const i = r * COLS + c, f = field(c, r, t), z = f + SIGMA * randn();
+      xh[i] += K * (z - xh[i]);
+      const e = xh[i] - f;
+      rowErr[c] += e * e;
+      const v = mode === "est" ? xh[i] : mode === "meas" ? z : mode === "true" ? f : null;
+      const lu = v === null ? ERR : VAL;
+      const idx = v === null ? Math.min(255, Math.abs(e) * 255 | 0) : Math.max(0, Math.min(255, (v + 1.25) / 2.5 * 255 | 0));
+      d[i * 4] = lu[idx * 3]; d[i * 4 + 1] = lu[idx * 3 + 1]; d[i * 4 + 2] = lu[idx * 3 + 2]; d[i * 4 + 3] = 255;
+    }
+    err2[c] += (rowErr[c] / rows - err2[c]) * 0.02;
+  }
+  octx.putImageData(img, 0, 0);
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(off, 0, 0, W, H);
+  drawBand();
+  requestAnimationFrame(frame);
+}
+
+// ---------- bottom band: Q axis + error curve ----------
+function drawBand() {
+  const inset = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sab")) || 0;
+  const bh = Math.min(170, H * 0.3), y0 = H - bh - inset, padX = 16;
+  const g = ctx.createLinearGradient(0, y0 - 40, 0, H);
+  g.addColorStop(0, "rgba(11,13,20,0)"); g.addColorStop(0.35, "rgba(11,13,20,0.82)"); g.addColorStop(1, "rgba(11,13,20,0.92)");
+  ctx.fillStyle = g; ctx.fillRect(0, y0 - 40, W, H - y0 + 40);
+
+  const xOf = c => (c + 0.5) / COLS * W;
+  const axisY = H - inset - 34, top = y0 + 26, maxE = 1.0;
+  const yOf = e => axisY - 8 - Math.min(e, maxE) / maxE * (axisY - 8 - top);
+
+  // error curve
+  let best = 0;
+  for (let c = 1; c < COLS; c++) if (err2[c] < err2[best]) best = c;
+  ctx.beginPath();
+  for (let c = 0; c < COLS; c++) { const x = xOf(c), y = yOf(Math.sqrt(err2[c])); c ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+  ctx.strokeStyle = "#e9e4da"; ctx.lineWidth = 1.5; ctx.stroke();
+  // reference: error of the raw measurement = σ
+  ctx.setLineDash([3, 4]); ctx.strokeStyle = "rgba(233,228,218,0.35)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, yOf(SIGMA)); ctx.lineTo(W, yOf(SIGMA)); ctx.stroke(); ctx.setLineDash([]);
+
+  ctx.font = "11px 'IBM Plex Mono', ui-monospace, monospace"; ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#8a8fa3"; ctx.textAlign = "left";
+  ctx.fillText("raw measurement error σ = " + SIGMA, padX, yOf(SIGMA) - 6);
+  ctx.fillText("RMS error of each column", padX, top - 8);
+
+  // best column marker
+  const bx = xOf(best), by = yOf(Math.sqrt(err2[best]));
+  ctx.fillStyle = "#2fb3a6"; ctx.beginPath(); ctx.arc(bx, by, 4, 0, 7); ctx.fill();
+  ctx.strokeStyle = "rgba(47,179,166,0.5)"; ctx.beginPath(); ctx.moveTo(bx, by + 6); ctx.lineTo(bx, axisY); ctx.stroke();
+  ctx.textAlign = bx > W - 140 ? "right" : "left";
+  ctx.fillText(`best Q ≈ ${Q[best].toExponential(0)}  ·  error ${Math.sqrt(err2[best]).toFixed(2)}`, bx + (bx > W - 140 ? -10 : 10), by - 8);
+
+  // Q axis (log decades)
+  ctx.strokeStyle = "rgba(233,228,218,0.35)"; ctx.beginPath(); ctx.moveTo(0, axisY); ctx.lineTo(W, axisY); ctx.stroke();
+  ctx.fillStyle = "#8a8fa3"; ctx.textAlign = "center";
+  for (let e = LOG_Q_MIN; e <= LOG_Q_MAX; e++) {
+    const x = (e - LOG_Q_MIN) / (LOG_Q_MAX - LOG_Q_MIN) * (W - W / COLS) + W / COLS / 2;
+    ctx.beginPath(); ctx.moveTo(x, axisY); ctx.lineTo(x, axisY + 5); ctx.stroke();
+    const label = e === 0 ? "Q = 1" : "1e" + e;
+    ctx.textAlign = e === LOG_Q_MIN ? "left" : e === LOG_Q_MAX ? "right" : "center";
+    ctx.fillText(label, Math.min(Math.max(x, padX), W - padX), axisY + 18);
+  }
+}
+
+// ---------- controls ----------
+const buttons = { est: "m-est", meas: "m-meas", true: "m-true", err: "m-err" };
+Object.entries(buttons).forEach(([m, id]) => document.getElementById(id).addEventListener("click", () => {
+  mode = m;
+  Object.values(buttons).forEach(b => document.getElementById(b).setAttribute("aria-pressed", String(b === id)));
+}));
+
+requestAnimationFrame(frame);
+</script>

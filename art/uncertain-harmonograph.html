@@ -1,0 +1,261 @@
+<meta charset="utf-8">
+<title>Uncertain Harmonograph</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  /* Layout: full-bleed canvas, a quiet lab-notebook HUD pinned to the corners. Single dark look by choice. */
+  :root {
+    --ink: #0b0d14;        /* night paper, slight blue bias */
+    --chalk: #e9e4da;      /* HUD text */
+    --dim: #8a8fa3;        /* secondary text */
+    --warm: #ffaa5a;       /* trusting the measurements */
+    --cool: #6eaaff;       /* flying blind, trusting the model */
+    --line: rgba(233, 228, 218, 0.18);
+    --display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+    color-scheme: dark;
+  }
+  html, body { height: 100%; }
+  body { background: var(--ink); color: var(--chalk); overflow: hidden; font-family: var(--mono); }
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; cursor: crosshair; }
+
+  .hud {
+    position: fixed; z-index: 1; pointer-events: none;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  .hud > * { pointer-events: auto; }
+  .top { top: calc(env(safe-area-inset-top, 0px) + 16px); left: 0; display: grid; gap: 10px; max-width: 34rem; }
+  .bottom {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 16px); left: 0; right: 0;
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+  }
+  h1 { margin: 0; font-family: var(--display); font-weight: 400; font-size: clamp(1.7rem, 4vw, 2.4rem); line-height: 1; text-wrap: balance; }
+  h1 em { color: var(--warm); }
+  .legend { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 11.5px; color: var(--dim); }
+  .legend b { color: var(--chalk); font-weight: 500; }
+  .sw { display: inline-block; width: 18px; vertical-align: middle; margin-right: 8px; }
+  .sw.dots { height: 6px; background: radial-gradient(circle, var(--chalk) 1px, transparent 1.5px) 0 0 / 6px 6px; opacity: .6; }
+  .sw.est { height: 2px; background: linear-gradient(90deg, var(--warm), var(--cool)); }
+  .sw.ell { height: 10px; border: 1px solid var(--warm); border-radius: 50%; }
+
+  .status { display: flex; gap: 8px; align-items: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .chip {
+    padding: 5px 10px; border-radius: 999px; border: 1px solid var(--warm); color: var(--warm);
+    letter-spacing: .08em; text-transform: uppercase; font-size: 11px; transition: color .3s, border-color .3s;
+  }
+  .chip.blind { border-color: var(--cool); color: var(--cool); }
+  .readout { color: var(--dim); }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    font: inherit; font-size: 12px; color: var(--chalk); background: rgba(11, 13, 20, .6);
+    border: 1px solid var(--line); border-radius: 6px; padding: 7px 12px; cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+  button:hover { border-color: var(--chalk); }
+  button:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px; }
+  button[aria-pressed="true"] { border-color: var(--chalk); background: rgba(233, 228, 218, .12); }
+  .hint { font-size: 11.5px; color: var(--dim); width: 100%; }
+  @media (max-width: 520px) { .legend { display: none; } }
+</style>
+
+<div class="hud top">
+  <h1>Uncertain <em>Harmonograph</em></h1>
+  <ul class="legend">
+    <li><span class="sw dots"></span><b>dust</b> noisy measurements of a hidden pen</li>
+    <li><span class="sw est"></span><b>line</b> Kalman estimate, warm = confident, blue = guessing from the model</li>
+    <li><span class="sw ell"></span><b>ellipse</b> 2σ uncertainty of the pen position</li>
+  </ul>
+</div>
+
+<div class="hud bottom">
+  <div class="status" aria-live="polite">
+    <span class="chip" id="chip">seeing</span>
+    <span class="readout" id="readout">K 0.00 · σ 0.00</span>
+  </div>
+  <div class="controls">
+    <button id="new" type="button">New figure</button>
+    <button id="truth" type="button" aria-pressed="false">Show hidden pen</button>
+  </div>
+  <p class="hint">Hold anywhere (or Space) to close the filter's eyes.</p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+<script>
+// ---------- model ----------
+// 4 oscillators, each a 2D state [a·cos, a·sin] rotating by ω per step (as in sim_oscillator.py).
+// Oscillators 0,1 drive x, 2,3 drive y. Measurement = noisy (x, y) of the pen.
+const N = 8;
+const QT = 1e-7;                    // true process noise: the hidden pen moves smoothly
+const QV = 5e-5;                    // filter's assumed process noise: its doubt, makes blind phases inflate
+const SIGMA = 0.2;                  // measurement noise std
+const BASE_W = 0.03;                // rad per step
+const RATIOS = [[2, 3], [3, 4], [1, 2], [3, 5], [4, 5], [1, 3], [2, 5]];
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const STEPS_PER_FRAME = reduceMotion ? 1 : 3;
+
+let F, x, xh, P, K = null;
+let autoBlind = 0, userBlind = false, showTruth = false;
+let uMin = 1, lastSeeing = true;
+const TRAIL = 1500, DUST = 700;
+let trail = [], dust = [], history = [];
+
+const randn = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+const zeros = (r, c) => Array.from({ length: r }, () => new Array(c).fill(0));
+
+function newFigure() {
+  const [a, c] = RATIOS[Math.floor(Math.random() * RATIOS.length)];
+  const d = (Math.random() < 0.5 ? -1 : 1) * (0.004 + Math.random() * 0.006);  // detune -> slow precession
+  const ws = [a, c + d, c, a + d].map(r => r * BASE_W);
+  F = zeros(N, N);
+  ws.forEach((w, i) => {
+    const cs = Math.cos(w), sn = Math.sin(w), j = 2 * i;
+    F[j][j] = cs; F[j][j + 1] = -sn; F[j + 1][j] = sn; F[j + 1][j + 1] = cs;
+  });
+  x = ws.flatMap(() => { const a = 0.5 + 0.5 * Math.random(), ph = 2 * Math.PI * Math.random(); return [a * Math.cos(ph), a * Math.sin(ph)]; });
+  xh = new Array(N).fill(0);
+  P = zeros(N, N); for (let i = 0; i < N; i++) P[i][i] = 0.5;
+  trail = []; dust = []; history = []; uMin = 1;
+}
+
+const Hx = v => [v[0] + v[2], v[4] + v[6]];
+
+function step() {
+  // truth evolves hidden
+  x = F.map(row => row.reduce((s, f, j) => s + f * x[j], 0) + Math.sqrt(QT) * randn());
+  const truth = Hx(x);
+  const z = [truth[0] + SIGMA * randn(), truth[1] + SIGMA * randn()];
+
+  // predict: xh = F xh, P = F P F' + Q
+  xh = F.map(row => row.reduce((s, f, j) => s + f * xh[j], 0));
+  const FP = F.map(row => P[0].map((_, j) => row.reduce((s, f, k) => s + f * P[k][j], 0)));
+  P = FP.map(row => F.map(frow => row.reduce((s, v, k) => s + v * frow[k], 0)));
+  for (let i = 0; i < N; i++) P[i][i] += QV;
+
+  const seeing = autoBlind <= 0 && !userBlind;
+  let g = 0;
+  if (seeing) {
+    // H picks components 0+2 (x) and 4+6 (y)
+    const PHt = P.map(r => [r[0] + r[2], r[4] + r[6]]);                     // 8x2
+    const S = [[PHt[0][0] + PHt[2][0] + SIGMA ** 2, PHt[0][1] + PHt[2][1]],
+               [PHt[4][0] + PHt[6][0], PHt[4][1] + PHt[6][1] + SIGMA ** 2]];
+    const det = S[0][0] * S[1][1] - S[0][1] * S[1][0];
+    const Si = [[S[1][1] / det, -S[0][1] / det], [-S[1][0] / det, S[0][0] / det]];
+    K = PHt.map(r => [r[0] * Si[0][0] + r[1] * Si[1][0], r[0] * Si[0][1] + r[1] * Si[1][1]]);
+    const e = Hx(xh), innov = [z[0] - e[0], z[1] - e[1]];
+    xh = xh.map((v, i) => v + K[i][0] * innov[0] + K[i][1] * innov[1]);
+    const HP = [P[0].map((v, j) => v + P[2][j]), P[4].map((v, j) => v + P[6][j])];  // 2x8
+    P = P.map((row, i) => row.map((v, j) => v - K[i][0] * HP[0][j] - K[i][1] * HP[1][j]));
+    for (let i = 0; i < N; i++) for (let j = i + 1; j < N; j++) P[i][j] = P[j][i] = (P[i][j] + P[j][i]) / 2;
+    g = ((K[0][0] + K[2][0]) + (K[4][1] + K[6][1])) / 2;  // diag of H K
+  }
+  if (autoBlind > 0) autoBlind--;
+  else if (Math.random() < 0.0006) autoBlind = 200 + Math.floor(Math.random() * 250);
+  return { truth, z, seeing, g };
+}
+
+function posCov() {
+  // Σ = H P H' (2x2)
+  const a = P[0][0] + P[0][2] + P[2][0] + P[2][2];
+  const b = P[0][4] + P[0][6] + P[2][4] + P[2][6];
+  const d = P[4][4] + P[4][6] + P[6][4] + P[6][6];
+  const m = (a + d) / 2, r = Math.sqrt(((a - d) / 2) ** 2 + b * b);
+  return { l1: m + r, l2: Math.max(m - r, 1e-9), ang: 0.5 * Math.atan2(2 * b, a - d) };
+}
+
+// ---------- drawing ----------
+let warmC, coolC;
+const center = () => [width / 2, height * 0.52];
+const scaleS = () => Math.min(width, height) * 0.2;
+const toScreen = p => { const [cx, cy] = center(), s = scaleS(); return [cx + s * p[0], cy + s * p[1]]; };
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  pixelDensity(Math.min(2, displayDensity()));
+  warmC = color(255, 170, 90); coolC = color(110, 170, 255);
+  newFigure();
+  canvas.addEventListener("pointerdown", () => { userBlind = true; });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(ev => canvas.addEventListener(ev, () => { userBlind = false; }));
+}
+
+function windowResized() { resizeCanvas(windowWidth, windowHeight); }
+
+// confidence in [0,1]: 1 at the filter's best uncertainty, falls as the ellipse grows
+const confidence = u => constrain(uMin / u, 0, 1) ** 2;
+
+function draw() {
+  background(11, 13, 20);
+
+  let seeing = true;
+  for (let i = 0; i < STEPS_PER_FRAME; i++) {
+    const r = step();
+    seeing = r.seeing;
+    history.push(r.truth); if (history.length > 260) history.shift();
+    if (r.seeing) { dust.push(r.z); if (dust.length > DUST) dust.shift(); }
+    const u = Math.sqrt(posCov().l1) / SIGMA;   // uncertainty relative to measurement noise
+    uMin = Math.min(uMin * 1.0005, u);
+    trail.push({ p: Hx(xh), u, c: confidence(u) });
+    if (trail.length > TRAIL) trail.shift();
+  }
+
+  // measurement dust, older = fainter
+  strokeWeight(1.6);
+  dust.forEach((z, i) => { const q = toScreen(z); stroke(220, 210, 195, 90 * (i + 1) / dust.length); point(q[0], q[1]); });
+
+  // estimate trail: thin and warm when confident, thick, blue and faint when guessing
+  for (let i = 1; i < trail.length; i++) {
+    const a = toScreen(trail[i - 1].p), b = toScreen(trail[i].p), t = trail[i];
+    const col = lerpColor(coolC, warmC, t.c);
+    col.setAlpha(255 * (i / trail.length) / (1 + 2.5 * t.u));
+    stroke(col); strokeWeight(1 + 3 * t.u);
+    line(a[0], a[1], b[0], b[1]);
+  }
+  const estPrev = toScreen(trail[trail.length - 1].p);
+
+  if (showTruth) {
+    noFill(); stroke(255, 255, 255, 150); strokeWeight(1);
+    beginShape(); history.forEach(p => { const q = toScreen(p); vertex(q[0], q[1]); }); endShape();
+    const t = toScreen(history[history.length - 1]); fill(255); noStroke(); circle(t[0], t[1], 5);
+  }
+
+  // uncertainty ellipse at the pen tip
+  const { l1, l2, ang } = posCov(), s = scaleS();
+  const col = lerpColor(coolC, warmC, trail[trail.length - 1].c);
+  push(); translate(estPrev[0], estPrev[1]); rotate(ang);
+  col.setAlpha(22); fill(col); noStroke();
+  ellipse(0, 0, 4 * s * Math.sqrt(l1), 4 * s * Math.sqrt(l2));                 // 2σ
+  col.setAlpha(150); noFill(); stroke(col); strokeWeight(1);
+  ellipse(0, 0, 4 * s * Math.sqrt(l1), 4 * s * Math.sqrt(l2));
+  col.setAlpha(70);  stroke(col);
+  ellipse(0, 0, 2 * s * Math.sqrt(l1), 2 * s * Math.sqrt(l2));                 // 1σ
+  col.setAlpha(255); fill(col); noStroke(); circle(0, 0, 6);
+  pop();
+
+  if (seeing !== lastSeeing) {
+    chip.textContent = seeing ? "seeing" : "blind";
+    chip.classList.toggle("blind", !seeing);
+    lastSeeing = seeing;
+  }
+  if (frameCount % 8 === 0) {
+    const g = seeing && K ? ((K[0][0] + K[2][0]) + (K[4][1] + K[6][1])) / 2 : 0;
+    readout.textContent = `K ${g.toFixed(2)} · σ ${Math.sqrt(l1).toFixed(2)}`;
+  }
+}
+
+// ---------- controls ----------
+const chip = document.getElementById("chip");
+const readout = document.getElementById("readout");
+const truthBtn = document.getElementById("truth");
+document.getElementById("new").addEventListener("click", newFigure);
+truthBtn.addEventListener("click", () => {
+  showTruth = !showTruth;
+  truthBtn.setAttribute("aria-pressed", String(showTruth));
+  truthBtn.textContent = showTruth ? "Hide hidden pen" : "Show hidden pen";
+});
+addEventListener("keydown", e => {
+  if (e.code === "Space" && !(e.target instanceof HTMLButtonElement)) { userBlind = true; e.preventDefault(); }
+});
+addEventListener("keyup", e => { if (e.code === "Space") userBlind = false; });
+</script>

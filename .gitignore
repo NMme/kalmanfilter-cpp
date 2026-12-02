@@ -1,0 +1,15 @@
+# build output
+build/
+*.so
+*.o
+a.out
+test_filter
+__pycache__/
+
+# local environments and editor
+.venv/
+.vscode/
+
+# old pybind experiments, kept locally only
+py_bind_test.cpp
+pybind_test.py
